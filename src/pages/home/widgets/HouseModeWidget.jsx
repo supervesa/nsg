@@ -9,7 +9,7 @@ import Paragraph from '../../../components/common/Paragraph';
 import { Clock, SlidersHorizontal } from 'lucide-react';
 
 export const meta = {
-  order: 10,
+  order: 12,
   title: 'Talon tila',
   id: 'house_mode'
 };
