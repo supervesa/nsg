@@ -2,7 +2,8 @@ import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Battery, Sun, Cloud, CloudSun, CloudRain, Zap, Clock, Car,
   CheckCircle2, AlertCircle, RefreshCw, Copy, Check, Code,
-  Send, XCircle, MinusCircle, ChevronDown, ChevronUp, SlidersHorizontal
+  Send, XCircle, MinusCircle, ChevronDown, ChevronUp, SlidersHorizontal,
+  BarChart3, RotateCcw
 } from 'lucide-react';
 
 export const meta = {
@@ -43,8 +44,18 @@ const getActionStatusMeta = (status) => {
   }
 };
 
+const formatSessionStatus = (status) => {
+  switch (status) {
+    case 'completed': return { text: 'Kuitti valmis', color: '#10b981' };
+    case 'scheduled': return { text: 'Ajastettu', color: '#3b82f6' };
+    case 'skipped_no_charge': return { text: 'Ei latausta', color: '#64748b' };
+    case 'superseded': return { text: 'Korvattu', color: '#94a3b8' };
+    default: return { text: 'Virhe', color: '#ef4444' };
+  }
+};
+
 export default function EvChargingSimulator({ data }) {
-  const [soc, setSoc] = useState(30);
+  const [soc, setSoc] = useState(50);
   const [weather, setWeather] = useState('cloudy');
 
   // Auton reaaliaikaiset tiedot HA:sta
@@ -53,14 +64,18 @@ export default function EvChargingSimulator({ data }) {
   const [carError, setCarError] = useState(null);
   const [isFetchingCar, setIsFetchingCar] = useState(false);
 
-  // Python API -optimointi
+  // Supabase-kuukausitilastot & viimeisimmät istunnot
+  const [evStats, setEvStats] = useState(null);
+
+  // Python API -optimointi (dynaamiset profiilit: saasto / arki / reissu_100)
   const [apiResponse, setApiResponse] = useState(null);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [apiError, setApiError] = useState(null);
-  const [manualBucketSize, setManualBucketSize] = useState(null);
+  const [manualProfile, setManualProfile] = useState(null);
 
   // Lähetysasetukset ja suoritusraportti
   const [targetAcLimit, setTargetAcLimit] = useState(80);
+  const [resetLimitTo80, setResetLimitTo80] = useState(false);
   const [enableDeparture1, setEnableDeparture1] = useState(true);
   const [enableScheduledCharging, setEnableScheduledCharging] = useState(true);
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
@@ -85,8 +100,29 @@ export default function EvChargingSimulator({ data }) {
   const pricesKey = useMemo(() => prices.join(','), [prices]);
 
   // =====================================================================
-  // 1. AUTOMAATTINEN PYTHON-OPTIMOINTI (Debounced, ei kuormita Kia-pilveä)
+  // 1. TILASTOJEN HAKU & AUTOMAATTINEN PYTHON-OPTIMOINTI
   // =====================================================================
+  const fetchEvStats = useCallback(async () => {
+    const apiKey = getApiKey();
+    if (!apiKey) return;
+    try {
+      const response = await fetch("https://nsg.asuscomm.com/python/api/ev-stats", {
+        method: 'GET',
+        headers: { 'X-API-Key': apiKey }
+      });
+      if (response.ok) {
+        const statsData = await response.json();
+        setEvStats(statsData);
+      }
+    } catch (err) {
+      console.error("EV-tilastojen haku epäonnistui:", err);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchEvStats();
+  }, [fetchEvStats]);
+
   const runOptimization = useCallback(async (signal = null) => {
     const apiKey = getApiKey();
     if (!apiKey) {
@@ -130,32 +166,47 @@ export default function EvChargingSimulator({ data }) {
   }, [soc, weather, pricesKey, runOptimization]);
 
   // =====================================================================
-  // 2. VALITTU IKKUNA & GRAAFIDATA (Suoraan Python API:n vastauksesta)
+  // 2. VALITTU PROFIILI & GRAAFIDATA (Suoraan Python API:sta)
   // =====================================================================
-  const activeBucketSize = manualBucketSize ?? apiResponse?.selected_bucket_hours ?? null;
+  const activeProfileKey = manualProfile ?? apiResponse?.selected_profile ?? 'arki';
 
-  const selectedBucket = useMemo(() => {
-    if (!apiResponse?.bucket_options?.length) return null;
+  const selectedOption = useMemo(() => {
+    if (!apiResponse?.target_options?.length) return null;
     return (
-      apiResponse.bucket_options.find(b => b.size === activeBucketSize) ||
-      apiResponse.bucket_options[0]
+      apiResponse.target_options.find(opt => opt.profile === activeProfileKey) ||
+      apiResponse.target_options[0]
     );
-  }, [apiResponse, activeBucketSize]);
+  }, [apiResponse, activeProfileKey]);
+
+  // Synkronoidaan AC-raja ja 80 % -palautus valitun profiilin mukaan
+  useEffect(() => {
+    if (!selectedOption) return;
+    if (AC_LIMIT_OPTIONS.includes(selectedOption.ac_charging_limit)) {
+      setTargetAcLimit(selectedOption.ac_charging_limit);
+    }
+    setResetLimitTo80(Boolean(selectedOption.reset_limit_to_80));
+  }, [selectedOption?.profile, selectedOption?.ac_charging_limit, selectedOption?.reset_limit_to_80]);
 
   const selectedWindowSpec = useMemo(() => {
-    if (!selectedBucket) return null;
-    const startHour = selectedBucket.start_index;
-    const endHourExclusive = selectedBucket.end_index + 1;
+    if (!selectedOption || selectedOption.hours_needed <= 0 || selectedOption.start_index === null) {
+      return null;
+    }
+    const startHour = selectedOption.start_index;
+    const endHourExclusive = selectedOption.end_index + 1;
     return {
-      size: selectedBucket.size,
+      profile: selectedOption.profile,
+      hoursNeeded: selectedOption.hours_needed,
       startHour,
       endHourExclusive,
       startTime: formatHourToHaTime(startHour),
       endTime: formatHourToHaTime(endHourExclusive),
-      totalCostEuros: selectedBucket.total_cost_euros,
-      avgPriceCents: selectedBucket.avg_price_cents
+      totalCostEuros: selectedOption.total_cost_euros,
+      avgPriceCents: selectedOption.avg_price_cents,
+      estimatedNetKwh: selectedOption.estimated_net_kwh,
+      estimatedGridKwh: selectedOption.estimated_grid_kwh,
+      targetSoc: selectedOption.target_soc
     };
-  }, [selectedBucket]);
+  }, [selectedOption]);
 
   const chartHours = useMemo(() => {
     const solarArr = apiResponse?.solar_yield_kw;
@@ -180,9 +231,16 @@ export default function EvChargingSimulator({ data }) {
       ac_charging_limit: targetAcLimit,
       enable_departure_1: enableDeparture1,
       enable_scheduled_charging: enableScheduledCharging,
-      force: false
+      force: false,
+      profile: selectedWindowSpec.profile,
+      planned_start_soc: soc,
+      target_soc: selectedWindowSpec.targetSoc,
+      reset_limit_to_80: resetLimitTo80,
+      estimated_net_kwh: selectedWindowSpec.estimatedNetKwh,
+      estimated_grid_kwh: selectedWindowSpec.estimatedGridKwh,
+      estimated_cost_eur: Number(selectedWindowSpec.totalCostEuros)
     };
-  }, [selectedWindowSpec, targetAcLimit, enableDeparture1, enableScheduledCharging]);
+  }, [selectedWindowSpec, targetAcLimit, enableDeparture1, enableScheduledCharging, soc, resetLimitTo80]);
 
   // =====================================================================
   // 3. HA-LUKU JA OHJAUKSEN LÄHETYS
@@ -203,11 +261,8 @@ export default function EvChargingSimulator({ data }) {
       setSoc(responseData.real_soc);
       setCarRange(responseData.real_range);
       setCarHaData(responseData);
-      setManualBucketSize(null);
-
-      if (AC_LIMIT_OPTIONS.includes(responseData.ac_charging_limit)) {
-        setTargetAcLimit(responseData.ac_charging_limit);
-      }
+      setManualProfile(null);
+      fetchEvStats();
     } catch (err) {
       console.error("HA-tietojen haku epäonnistui:", err);
       setCarError(err.message);
@@ -242,6 +297,7 @@ export default function EvChargingSimulator({ data }) {
 
       setApplyReport(responseData);
       setJsonTab('report');
+      fetchEvStats();
     } catch (err) {
       console.error("Latausikkunan lähetys epäonnistui:", err);
       setApplyError(err.message);
@@ -263,7 +319,7 @@ export default function EvChargingSimulator({ data }) {
     }
     return requestPayload
       ? JSON.stringify(requestPayload, null, 2)
-      : '// Odotetaan Python API:n laskentaa...';
+      : '// Valitulle profiilille ei ole lataustarvetta tai laskenta on kesken.';
   }, [jsonTab, carHaData, requestPayload, applyReport]);
 
   const handleCopyJson = async () => {
@@ -287,6 +343,7 @@ export default function EvChargingSimulator({ data }) {
   const summary = carHaData?.summary;
   const schedBadge = formatSwitchBadge(summary?.scheduled_charging);
   const dep1Badge = formatSwitchBadge(summary?.scheduled_departure_1);
+  const monthly = evStats?.current_month;
 
   return (
     <section className="ui-panel" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -294,7 +351,7 @@ export default function EvChargingSimulator({ data }) {
       {/* 1. OTSIKKO & AUTON TILA */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
         <h3 style={{ margin: 0, fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Zap size={20} style={{ color: '#eab308' }} /> EV Latausoptimoija
+          <Zap size={20} style={{ color: '#eab308' }} /> EV Latausoptimoija (77 kWh)
         </h3>
         <button
           onClick={fetchRealCarData}
@@ -316,6 +373,37 @@ export default function EvChargingSimulator({ data }) {
         </div>
       )}
 
+      {/* KUUKAUDEN TOTEUTUNUT KULUTUS (Supabasesta) */}
+      {monthly && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px' }}>
+          <div style={{ padding: '8px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)' }}>
+            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '2px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <BarChart3 size={11} /> Kuukauden lataus
+            </div>
+            <strong style={{ fontSize: '0.88rem' }}>{Number(monthly.total_grid_kwh || 0).toFixed(1)} kWh</strong>
+          </div>
+
+          <div style={{ padding: '8px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)' }}>
+            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '2px' }}>Toteutunut kustannus</div>
+            <strong style={{ fontSize: '0.88rem' }}>{Number(monthly.total_cost_eur || 0).toFixed(2)} €</strong>
+          </div>
+
+          <div style={{ padding: '8px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)' }}>
+            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '2px' }}>Keskihinta</div>
+            <strong style={{ fontSize: '0.88rem' }}>{Number(monthly.weighted_avg_cents_kwh || 0).toFixed(2)} snt/kWh</strong>
+          </div>
+
+          <div style={{ padding: '8px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)' }}>
+            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '2px' }}>Edellinen 100 %</div>
+            <strong style={{ fontSize: '0.88rem', color: (monthly.days_since_full_charge ?? 0) >= 30 ? '#f59e0b' : 'inherit' }}>
+              {monthly.days_since_full_charge !== null && monthly.days_since_full_charge !== undefined
+                ? `${monthly.days_since_full_charge} pv sitten`
+                : 'Ei merkintää'}
+            </strong>
+          </div>
+        </div>
+      )}
+
       {/* KOMPAKTI AUTON HA-TILAPALKKI (näkyy kun haettu) */}
       {summary && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' }}>
@@ -329,7 +417,7 @@ export default function EvChargingSimulator({ data }) {
           </div>
 
           <div style={{ padding: '8px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)' }}>
-            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '3px' }}>AC-raja</div>
+            <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginBottom: '3px' }}>AC-raja autossa</div>
             <strong style={{ fontSize: '0.86rem' }}>
               {summary.ac_charging_limit ? `${summary.ac_charging_limit} %` : '—'}
             </strong>
@@ -368,7 +456,7 @@ export default function EvChargingSimulator({ data }) {
             min="0"
             max="100"
             value={soc}
-            onChange={(e) => { setSoc(Number(e.target.value)); setManualBucketSize(null); }}
+            onChange={(e) => { setSoc(Number(e.target.value)); setManualProfile(null); }}
             style={{ width: '100%', cursor: 'pointer', accentColor: '#eab308' }}
           />
         </div>
@@ -381,22 +469,28 @@ export default function EvChargingSimulator({ data }) {
         </div>
       </div>
 
-      {/* 3. PYTHON API:N LATAUSEHDOTUKSET + LÄHETYS */}
+      {/* 3. PYTHON API:N DYNAAMISET TAVOITEPROFIILIT + LÄHETYS */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
           <h4 style={{ margin: 0, fontSize: '0.95rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Car size={17} /> Python API:n latausehdotukset
             {isOptimizing && <RefreshCw size={14} className="spin" style={{ color: 'var(--color-text-muted)' }} />}
           </h4>
-          {manualBucketSize !== null && apiResponse && (
+          {manualProfile !== null && apiResponse && (
             <button
-              onClick={() => setManualBucketSize(null)}
+              onClick={() => setManualProfile(null)}
               style={{ fontSize: '0.75rem', padding: '3px 8px', borderRadius: '4px', border: '1px solid var(--color-border)', background: 'transparent', color: 'var(--color-text-muted)', cursor: 'pointer' }}
             >
-              Suositus ({apiResponse.selected_bucket_hours}h)
+              Palauta suositus
             </button>
           )}
         </div>
+
+        {apiResponse?.reasoning && (
+          <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '-6px' }}>
+            {apiResponse.reasoning}
+          </div>
+        )}
 
         {apiError && (
           <div style={{ padding: '10px 12px', backgroundColor: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', borderRadius: '6px', fontSize: '0.82rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
@@ -410,15 +504,16 @@ export default function EvChargingSimulator({ data }) {
           </div>
         )}
 
-        {apiResponse?.bucket_options && (
+        {apiResponse?.target_options && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {apiResponse.bucket_options.map(bucket => {
-              const isSelected = bucket.size === selectedBucket?.size;
-              const isRecommended = bucket.size === apiResponse.selected_bucket_hours;
+            {apiResponse.target_options.map(option => {
+              const isSelected = option.profile === selectedOption?.profile;
+              const isRecommended = option.profile === apiResponse.selected_profile;
+              const hasNeed = option.hours_needed > 0 && option.start_index !== null;
               return (
                 <div
-                  key={bucket.size}
-                  onClick={() => setManualBucketSize(bucket.size)}
+                  key={option.profile}
+                  onClick={() => setManualProfile(option.profile)}
                   style={{
                     display: 'flex', alignItems: 'flex-start', padding: '12px', borderRadius: '8px',
                     backgroundColor: isSelected ? 'rgba(16, 185, 129, 0.06)' : 'var(--color-bg-clean)',
@@ -431,26 +526,40 @@ export default function EvChargingSimulator({ data }) {
                   </div>
                   <div style={{ flex: 1 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px', flexWrap: 'wrap', gap: '6px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <strong style={{ color: isSelected ? 'var(--color-text-main)' : 'var(--color-text-muted)', fontSize: '0.95rem' }}>
-                          {bucket.size}h Lataus
+                          {option.label}
                         </strong>
                         {isRecommended && (
                           <span style={{ fontSize: '0.7rem', fontWeight: 600, padding: '1px 6px', borderRadius: '999px', backgroundColor: 'rgba(59, 130, 246, 0.14)', color: '#3b82f6' }}>
                             Suositus
                           </span>
                         )}
+                        {option.profile === 'reissu_100' && apiResponse.balance_reminder && (
+                          <span style={{ fontSize: '0.7rem', fontWeight: 600, padding: '1px 6px', borderRadius: '999px', backgroundColor: 'rgba(245, 158, 11, 0.16)', color: '#d97706' }}>
+                            Tasaus suositeltava
+                          </span>
+                        )}
                       </div>
                       <strong style={{ color: isSelected ? '#10b981' : 'var(--color-text-main)', fontSize: '1.02rem' }}>
-                        {bucket.total_cost_euros} €
+                        {hasNeed ? `${option.total_cost_euros} €` : '0.00 €'}
                       </strong>
                     </div>
+
                     <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>
-                      Klo {String(bucket.start_index).padStart(2, '0')}:00 – {String((bucket.end_index + 1) % 24).padStart(2, '0')}:00 ({bucket.avg_price_cents} snt/kWh)
+                      {hasNeed ? (
+                        <>
+                          Klo {String(option.start_index).padStart(2, '0')}:00 – {String((option.end_index + 1) % 24).padStart(2, '0')}:00
+                          {' '}({option.hours_needed}h, ~{option.estimated_grid_kwh} kWh verkosta, {option.avg_price_cents} snt/kWh)
+                        </>
+                      ) : (
+                        'Ei lataustarvetta tälle tavoitteelle'
+                      )}
                     </div>
+
                     {isSelected && (
                       <p style={{ margin: '5px 0 0 0', fontSize: '0.8rem', color: 'var(--color-text-main)', fontStyle: 'italic' }}>
-                        {bucket.explanation}
+                        {option.explanation}
                       </p>
                     )}
                   </div>
@@ -468,7 +577,10 @@ export default function EvChargingSimulator({ data }) {
               {AC_LIMIT_OPTIONS.map(limit => (
                 <button
                   key={limit}
-                  onClick={() => setTargetAcLimit(limit)}
+                  onClick={() => {
+                    setTargetAcLimit(limit);
+                    if (limit <= 80) setResetLimitTo80(false);
+                  }}
                   disabled={isApplying}
                   style={{
                     padding: '4px 8px', borderRadius: '4px', fontSize: '0.78rem', cursor: 'pointer',
@@ -490,7 +602,7 @@ export default function EvChargingSimulator({ data }) {
                   color: 'var(--color-text-muted)', fontSize: '0.75rem', cursor: 'pointer'
                 }}
               >
-                <SlidersHorizontal size={13} /> Kytkimet
+                <SlidersHorizontal size={13} /> Asetukset
               </button>
             </div>
 
@@ -501,17 +613,30 @@ export default function EvChargingSimulator({ data }) {
                 display: 'flex', alignItems: 'center', gap: '8px', padding: '9px 16px', borderRadius: '6px',
                 border: 'none', backgroundColor: '#10b981', color: '#fff', fontWeight: 600, fontSize: '0.86rem',
                 cursor: isApplying || !selectedWindowSpec ? 'not-allowed' : 'pointer',
-                opacity: isApplying || !selectedWindowSpec ? 0.65 : 1
+                opacity: isApplying || !selectedWindowSpec ? 0.6 : 1
               }}
             >
               {isApplying ? <RefreshCw size={15} className="spin" /> : <Send size={15} />}
               {isApplying
                 ? 'Lähetetään Kialle...'
                 : selectedWindowSpec
-                  ? `Lähetä (${selectedWindowSpec.startTime.slice(0, 5)}–${selectedWindowSpec.endTime.slice(0, 5)})`
-                  : 'Lähetä autolle'}
+                  ? `Lähetä (${selectedWindowSpec.startTime.slice(0, 5)}–${selectedWindowSpec.endTime.slice(0, 5)}, ${targetAcLimit}%)`
+                  : 'Ei lataustarvetta'}
             </button>
           </div>
+
+          {targetAcLimit > 80 && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', color: 'var(--color-text-main)', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={resetLimitTo80}
+                disabled={isApplying}
+                onChange={(e) => setResetLimitTo80(e.target.checked)}
+              />
+              <RotateCcw size={13} style={{ color: '#10b981' }} />
+              Palauta AC-latausraja automaattisesti 80 %:iin latauksen kuittauksen yhteydessä
+            </label>
+          )}
 
           {showAdvancedOptions && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', paddingTop: '8px', borderTop: '1px dashed var(--color-border)', fontSize: '0.8rem' }}>
@@ -537,6 +662,7 @@ export default function EvChargingSimulator({ data }) {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <strong style={{ fontSize: '0.82rem' }}>
                   Valmis: {applyReport.applied_count} päivitetty, {applyReport.skipped_count} ohitettu, {applyReport.failed_count} virhettä
+                  {applyReport.db_logged ? ` (loki #${applyReport.session_id})` : ''}
                 </strong>
                 <button
                   onClick={fetchRealCarData}
@@ -550,6 +676,11 @@ export default function EvChargingSimulator({ data }) {
                   <RefreshCw size={12} className={isFetchingCar ? "spin" : ""} /> Päivitä tila
                 </button>
               </div>
+              {!applyReport.db_logged && applyReport.db_note && (
+                <div style={{ fontSize: '0.74rem', color: '#d97706' }}>
+                  Huom: Supabase-lokitus ohitettiin ({applyReport.db_note}).
+                </div>
+              )}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                 {applyReport.results?.map(item => {
                   const metaInfo = getActionStatusMeta(item.status);
@@ -588,7 +719,9 @@ export default function EvChargingSimulator({ data }) {
         <div style={{ overflowX: 'auto', paddingBottom: '24px', WebkitOverflowScrolling: 'touch' }}>
           <div style={{ display: 'flex', height: '160px', alignItems: 'flex-end', gap: '2px', borderBottom: '1px solid var(--color-border)', minWidth: '450px' }}>
             {chartHours.map((hour, idx) => {
-              const isSelected = selectedBucket ? idx >= selectedBucket.start_index && idx <= selectedBucket.end_index : false;
+              const isSelected = selectedWindowSpec
+                ? idx >= selectedWindowSpec.startHour && idx < selectedWindowSpec.endHourExclusive
+                : false;
               const originalHeight = Math.min(100, Math.max((Math.max(hour.price, 0) / maxPrice) * 100, 2));
               const effectiveHeight = Math.min(100, Math.max((Math.max(hour.effectivePrice, 0) / maxPrice) * 100, 2));
               const solarHeight = Math.min(100, (hour.solarYield / maxSolarScale) * 100);
@@ -609,7 +742,38 @@ export default function EvChargingSimulator({ data }) {
         </div>
       </div>
 
-      {/* 5. TAITETTAVA TEKNINEN JSON (Piilossa oletuksena) */}
+      {/* 5. VIIMEISIMMÄT LATAUSISTUNNOT (Kompakti kuittilista) */}
+      {evStats?.recent_sessions?.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+          <h4 style={{ margin: '0 0 4px 0', fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>Viimeisimmät lataustapahtumat</h4>
+          {evStats.recent_sessions.map(sess => {
+            const st = formatSessionStatus(sess.status);
+            const startD = new Date(sess.window_start_at);
+            const endD = new Date(sess.window_end_at);
+            const timeLabel = `${startD.toLocaleDateString('fi-FI', { day: 'numeric', month: 'numeric' })} ${startD.toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit' })}–${endD.toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit' })}`;
+            return (
+              <div
+                key={sess.id}
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', padding: '6px 10px', borderRadius: '6px', backgroundColor: 'var(--color-bg-clean)', border: '1px solid var(--color-border)', fontSize: '0.76rem' }}
+              >
+                <span>
+                  <strong>{timeLabel}</strong> · {sess.profile} ({sess.actual_start_soc ?? sess.planned_start_soc ?? '—'}% &rarr; {sess.actual_end_soc ?? sess.target_soc}%)
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  {sess.status === 'completed' && (
+                    <span>
+                      <strong>{Number(sess.actual_grid_kwh || 0).toFixed(1)} kWh</strong> · {sess.actual_cost_eur !== null ? `${Number(sess.actual_cost_eur).toFixed(2)} €` : '—'}
+                    </span>
+                  )}
+                  <span style={{ fontWeight: 600, color: st.color }}>{st.text}</span>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 6. TAITETTAVA TEKNINEN JSON */}
       <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '10px' }}>
         <button
           onClick={() => setShowDebugJson(prev => !prev)}
