@@ -388,7 +388,7 @@ const resolveHouseMode = (rows, nowMs) => {
   };
 };
 
-// Reunukseton, puhdas edistymispalkki (Away-tilassa esivalmistelujakso näkyy pehmeänä loppuvyöhykkeenä)
+// Reunukseton, puhdas edistymispalkki (<span>-elementteinä, jotta kelpaa myös <p>-tagin sisälle)
 function ModeProgressBar({ percent, color, prepZonePct = null, height = 6 }) {
   if (percent === null || percent === undefined) return null;
   const clamped = Math.max(0, Math.min(100, percent));
@@ -396,8 +396,9 @@ function ModeProgressBar({ percent, color, prepZonePct = null, height = 6 }) {
   const visualWidth = clamped === 0 ? 3 : Math.max(3, clamped);
 
   return (
-    <div
+    <span
       style={{
+        display: 'block',
         position: 'relative',
         width: '100%',
         height: `${height}px`,
@@ -407,9 +408,10 @@ function ModeProgressBar({ percent, color, prepZonePct = null, height = 6 }) {
       }}
     >
       {prepZonePct !== null && prepZonePct > 0 && (
-        <div
+        <span
           title="Paluun esivalmistelujakso"
           style={{
+            display: 'block',
             position: 'absolute',
             top: 0,
             right: 0,
@@ -419,8 +421,9 @@ function ModeProgressBar({ percent, color, prepZonePct = null, height = 6 }) {
           }}
         />
       )}
-      <div
+      <span
         style={{
+          display: 'block',
           position: 'relative',
           width: `${visualWidth}%`,
           height: '100%',
@@ -429,7 +432,7 @@ function ModeProgressBar({ percent, color, prepZonePct = null, height = 6 }) {
           transition: 'width 0.4s ease'
         }}
       />
-    </div>
+    </span>
   );
 }
 
@@ -494,7 +497,7 @@ export function NormalWidget({ data }) {
           value={mode.label}
           unit=""
           description={
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+            <span style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
               <span>{mode.shortLine}</span>
               {mode.progressPct !== null && (
                 <ModeProgressBar
@@ -504,7 +507,7 @@ export function NormalWidget({ data }) {
                   height={5}
                 />
               )}
-            </div>
+            </span>
           }
           subLabel={mode.subLabel}
           subValue={mode.subValue}
