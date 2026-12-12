@@ -1,112 +1,157 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { supabase } from '../config/supabaseClient';
 
 const SentinelContext = createContext();
 const ROLE_HIERARCHY = ['user', 'moderator', 'admin', 'superadmin'];
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export function SentinelProvider({ children }) {
+  const [authUserId, setAuthUserId] = useState(undefined); // undefined = auth ei ole vielä vastannut
   const [userProfile, setUserProfile] = useState(null);
   const [systemModules, setSystemModules] = useState([]);
   const [isSentinelLoading, setIsSentinelLoading] = useState(true);
-  
+  const [sentinelError, setSentinelError] = useState(null);
+
   const [circleOptions, setCircleOptions] = useState([]);
   const [roleOptions, setRoleOptions] = useState([]);
 
+  const lastUserIdRef = useRef(undefined);
+
+  // 1. Kuunnellaan vain kirjautumistilan muutoksia synkronisesti (ei tietokantahakuja callbackin sisällä)
   useEffect(() => {
-    const { data: authListener } = supabase.auth.onAuthStateChange(
-      async (event, session) => {
-        if (session?.user) {
-          
-          // Nyt vain pysäytämme ikuisen luupin ja annamme App.jsx:n ohjata
-          if (event === 'PASSWORD_RECOVERY') {
-            console.log('Sentinel: Tunnistettiin palautus, poistetaan lataus ja annetaan periksi reitittimelle.');
-            setIsSentinelLoading(false);
-            return; 
-          }
-
-          if (event === 'USER_UPDATED') {
-            setIsSentinelLoading(false);
-            return;
-          }
-
-          await loadSentinelData(session.user.id, false);
-        } else {
-          setUserProfile(null);
-          setIsSentinelLoading(false);
-        }
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsSentinelLoading(false);
+        return;
       }
-    );
+
+      const nextUserId = session?.user?.id ?? null;
+
+      if (!nextUserId) {
+        lastUserIdRef.current = null;
+        setAuthUserId(null);
+        setUserProfile(null);
+        setSentinelError(null);
+        setIsSentinelLoading(false);
+        return;
+      }
+
+      // Käynnistetään haku vain, kun käyttäjä oikeasti vaihtuu (ohittaa TOKEN_REFRESHED-välähdykset)
+      if (nextUserId !== lastUserIdRef.current) {
+        lastUserIdRef.current = nextUserId;
+        setIsSentinelLoading(true);
+        setSentinelError(null);
+        setAuthUserId(nextUserId);
+      }
+    });
 
     return () => {
       authListener.subscription.unsubscribe();
     };
   }, []);
 
-  const loadSentinelData = async (userId, isBackground = false) => {
+  const loadSentinelData = useCallback(async (userId, { isBackground = false, isCancelled = () => false } = {}) => {
     if (!isBackground) {
       setIsSentinelLoading(true);
     }
-    
-    try {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .single();
+    setSentinelError(null);
 
-      const { data: modules } = await supabase
-        .from('system_modules')
-        .select('*')
-        .eq('is_active', true);
+    const maxAttempts = 3;
 
-      const { data: circlesData } = await supabase
-        .from('security_circles')
-        .select('*')
-        .order('sort_order');
-        
-      const { data: rolesData } = await supabase
-        .from('role_permissions')
-        .select('*');
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const [profileRes, modulesRes, circlesRes, rolesRes] = await Promise.all([
+          supabase.from('profiles').select('*').eq('id', userId).single(),
+          supabase.from('system_modules').select('*').eq('is_active', true),
+          supabase.from('security_circles').select('*').order('sort_order'),
+          supabase.from('role_permissions').select('*')
+        ]);
 
-      setUserProfile(profile);
-      setSystemModules(modules || []);
+        if (isCancelled()) return;
 
-      if (circlesData) {
-        setCircleOptions(circlesData.map(c => ({ value: c.value, label: c.label })));
+        if (profileRes.error || !profileRes.data) {
+          throw profileRes.error || new Error('Profiilia ei löytynyt');
+        }
+
+        setUserProfile(profileRes.data);
+        setSystemModules(modulesRes.data || []);
+
+        if (circlesRes.data) {
+          setCircleOptions(circlesRes.data.map((c) => ({ value: c.value, label: c.label })));
+        }
+        if (rolesRes.data) {
+          setRoleOptions(rolesRes.data.map((r) => ({ value: r.role, label: r.label || r.role })));
+        }
+
+        setIsSentinelLoading(false);
+        return;
+      } catch (error) {
+        if (isCancelled()) return;
+
+        if (attempt < maxAttempts) {
+          await wait(400 * attempt);
+        } else {
+          console.error('Sentinel kohtasi virheen:', error);
+          setSentinelError(error?.message || 'Profiilin lataus epäonnistui');
+          setIsSentinelLoading(false);
+        }
       }
-      if (rolesData) {
-        setRoleOptions(rolesData.map(r => ({ value: r.role, label: r.label || r.role })));
-      }
+    }
+  }, []);
 
-    } catch (error) {
-      console.error('Sentinel kohtasi virheen:', error);
-    } finally {
+  // 2. Haetaan profiili ja järjestelmätiedot erillisessä efektissä heti kun authUserId on tiedossa
+  useEffect(() => {
+    if (authUserId === undefined) return;
+
+    if (authUserId === null) {
+      setUserProfile(null);
       setIsSentinelLoading(false);
+      return;
     }
-  };
 
-  const refreshSentinel = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user) {
-      await loadSentinelData(user.id, true);
+    let cancelled = false;
+    loadSentinelData(authUserId, {
+      isBackground: false,
+      isCancelled: () => cancelled
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUserId, loadSentinelData]);
+
+  const refreshSentinel = useCallback(async () => {
+    const targetId = authUserId || (await supabase.auth.getUser()).data?.user?.id;
+    if (targetId) {
+      await loadSentinelData(targetId, { isBackground: false });
     }
-  };
+  }, [authUserId, loadSentinelData]);
 
   const hasModule = (moduleKey) => {
-    return userProfile?.permissions?.[moduleKey] === true;
+    const perms = typeof userProfile?.permissions === 'string'
+      ? JSON.parse(userProfile.permissions || '{}')
+      : (userProfile?.permissions || {});
+    return perms?.[moduleKey] === true;
   };
 
   const hasRole = (requiredRole) => {
-    if (!userProfile) return false;
+    if (!userProfile?.role) return false;
+    if (userProfile.role === requiredRole) return true;
+
     const currentLevel = ROLE_HIERARCHY.indexOf(userProfile.role);
     const requiredLevel = ROLE_HIERARCHY.indexOf(requiredRole);
+    if (currentLevel === -1 || requiredLevel === -1) return false;
+
     return currentLevel >= requiredLevel;
   };
 
   const value = {
     userProfile,
+    profile: userProfile, // Yhteensopivuus Sidebarin ja muiden komponenttien kanssa
     systemModules,
     isSentinelLoading,
+    sentinelError,
     hasModule,
     hasRole,
     refreshSentinel,

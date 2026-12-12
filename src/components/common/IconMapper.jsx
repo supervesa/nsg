@@ -1,18 +1,16 @@
 import React from 'react';
-// Tuodaan ikonit (lisää tänne uusia, jos keksit uusia moduuleja myöhemmin)
-import { Image, Dumbbell, Briefcase, LayoutGrid } from 'lucide-react';
+import { Image, Dumbbell, Briefcase, LayoutGrid, Home, Terminal } from 'lucide-react';
 
 const iconMap = {
-  'Image': Image,
-  'Dumbbell': Dumbbell,
-  'Briefcase': Briefcase,
+  Image,
+  Dumbbell,
+  Briefcase,
+  LayoutGrid,
+  Home,
+  Terminal
 };
 
-function IconMapper({ name, size = 20, className = '' }) {
-  // Jos nimeä ei löydy, näytetään oletuksena 'LayoutGrid'
-  const IconComponent = iconMap[name] || LayoutGrid; 
-  
-  return <IconComponent size={size} className={className} />;
+export default function IconMapper({ name, className = '', size = 20 }) {
+  const IconComponent = iconMap[name] || LayoutGrid;
+  return <IconComponent className={className} size={size} />;
 }
-
-export default IconMapper;
